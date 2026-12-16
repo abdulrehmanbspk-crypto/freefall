@@ -5,7 +5,6 @@ model through OpenRouter's Decisions API (`jev:openrouter:typesafe/jev-1.14`,
 POST /decisions), so one OpenRouter key covers planner and decider.
 """
 
-import base64
 import json
 import os
 from time import perf_counter
@@ -71,7 +70,7 @@ class JevDecider:
             body["state"] = [json.dumps(evidence)] + [
                 {
                     "type": "image_url",
-                    "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(f.jpeg).decode("ascii")},
+                    "image_url": {"url": f.data_url()},
                 }
                 for f in images
             ]
@@ -80,7 +79,7 @@ class JevDecider:
                 str(uuid4()): {
                     "type": "image",
                     "format": "jpg",
-                    "data_base64": base64.b64encode(f.jpeg).decode("ascii"),
+                    "data_base64": f.b64(),
                 }
                 for f in images
             }

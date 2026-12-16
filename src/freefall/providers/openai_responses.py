@@ -1,6 +1,5 @@
 """Stream text commands from the OpenAI Responses SSE endpoint."""
 
-import base64
 import json
 import os
 from dataclasses import asdict
@@ -12,8 +11,7 @@ from .base import Frame, Message, ProviderError, StreamTiming
 
 
 def image_part(frame: Frame):
-    data = base64.b64encode(frame.jpeg).decode("ascii")
-    return {"type": "input_image", "image_url": "data:image/jpeg;base64," + data}
+    return {"type": "input_image", "image_url": frame.data_url()}
 
 
 def inputs(messages, images):

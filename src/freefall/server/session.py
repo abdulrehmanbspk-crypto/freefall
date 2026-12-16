@@ -32,6 +32,7 @@ from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..redact import error_text, redact
+from ..privacy import FrameGuard
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
 from ..safety.gate import TypedLine
@@ -483,6 +484,7 @@ class Session:
         # dimensions. The privacy mask and observation time can still change.
         payload = bytes(payload)
         previous = self._validated_jpeg
+        guard_ok: bool | None = None
         if previous is not None and payload == previous[0]:
             payload, w, h = previous
         else:
@@ -495,7 +497,9 @@ class Session:
                     raise ValueError("frame too large")
                 im.load()
                 w, h = im.size
-        if self.frame_guard is not None and not self.frame_guard(payload):
+                if type(self.frame_guard) is FrameGuard:
+                    guard_ok = self.frame_guard.check_image(im)
+        if self.frame_guard is not None and not (guard_ok if guard_ok is not None else self.frame_guard(payload)):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
             # (the capture region changed) needs fresh window rects.

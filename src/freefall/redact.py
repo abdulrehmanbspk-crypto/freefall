@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import os
 import re
+import urllib.request
+from urllib.parse import unquote, urlsplit
 
 MARK = "[redacted]"
 
@@ -116,11 +118,27 @@ def remember_env(name: str) -> None:
         _extra_envs.add(name)
 
 
-def _secret_env_names() -> set[str]:
-    from .config import DEFAULT_KEY_ENVS
+_ORIG_GETPROXIES = urllib.request.getproxies
+_REGISTRY_PROXIES_CACHE: dict[str, str] | None = None
+_DEFAULT_ENV_NAMES: set[str] | None = None
 
-    names = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
-    names |= {k for k in os.environ if k.upper().endswith(_SECRET_SUFFIXES)}
+
+def _default_env_names() -> set[str]:
+    global _DEFAULT_ENV_NAMES
+    if _DEFAULT_ENV_NAMES is None:
+        from .config import DEFAULT_KEY_ENVS
+
+        _DEFAULT_ENV_NAMES = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs}
+    return _DEFAULT_ENV_NAMES
+
+
+def _secret_env_names() -> set[str]:
+    names = set(_default_env_names())
+    if _extra_envs:
+        names |= _extra_envs
+    for k in os.environ:
+        if k.upper().endswith(_SECRET_SUFFIXES):
+            names.add(k)
     return names
 
 
@@ -130,16 +148,27 @@ def configured_secrets() -> list[str]:
     return sorted((v for v in values if len(v) >= _MIN_SECRET_LEN), key=len, reverse=True)
 
 
+def _system_proxies() -> dict[str, str]:
+    global _REGISTRY_PROXIES_CACHE
+    if urllib.request.getproxies is not _ORIG_GETPROXIES:
+        return urllib.request.getproxies()
+    proxies = urllib.request.getproxies_environment()
+    if proxies:
+        return proxies
+    if _REGISTRY_PROXIES_CACHE is None:
+        _REGISTRY_PROXIES_CACHE = _ORIG_GETPROXIES()
+    return _REGISTRY_PROXIES_CACHE
+
+
 def proxy_passwords() -> list[str]:
     """Passwords in the proxies this process would use (the *_PROXY env vars,
     else the macOS system setting), raw and percent-decoded, so an error that
     quotes one outside a URL is still scrubbed."""
-    import urllib.request
-    from urllib.parse import unquote, urlsplit
-
     try:
-        proxies = urllib.request.getproxies()
+        proxies = _system_proxies()
     except Exception:
+        return []
+    if not proxies:
         return []
     out: set[str] = set()
     for url in proxies.values():
@@ -152,6 +181,21 @@ def proxy_passwords() -> list[str]:
     return sorted(out)
 
 
+_PATTERN_GUARDS: tuple[tuple[str | None, re.Pattern[str], str], ...] = (
+    (None, _PATTERNS[0][0], _PATTERNS[0][1]),
+    (None, _PATTERNS[1][0], _PATTERNS[1][1]),
+    (None, _PATTERNS[2][0], _PATTERNS[2][1]),
+    ("=", _PATTERNS[3][0], _PATTERNS[3][1]),
+    (None, _PATTERNS[4][0], _PATTERNS[4][1]),
+    ("=", _PATTERNS[5][0], _PATTERNS[5][1]),
+    ("sk-", _PATTERNS[6][0], _PATTERNS[6][1]),
+    ("xox", _PATTERNS[7][0], _PATTERNS[7][1]),
+    ("vck_", _PATTERNS[8][0], _PATTERNS[8][1]),
+    ("AIza", _PATTERNS[9][0], _PATTERNS[9][1]),
+    ("eyJ", _PATTERNS[10][0], _PATTERNS[10][1]),
+)
+
+
 def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
     """`text` with configured key values, the passwords of the proxies in use,
     `extra` values, URL credentials and token shapes scrubbed."""
@@ -161,16 +205,22 @@ def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
     # Longest first across ALL sources: replacing a short prefix value first
     # would leave the tail of a longer secret it prefixes visible.
     candidates = (*proxy_passwords(), *extra)
-    values = sorted(
-        {*configured_secrets(), *(v for v in candidates if v and len(v) >= _MIN_SECRET_LEN)}, key=len, reverse=True
-    )
+    if candidates:
+        values = sorted(
+            {*configured_secrets(), *(v for v in candidates if v and len(v) >= _MIN_SECRET_LEN)},
+            key=len,
+            reverse=True,
+        )
+    else:
+        values = configured_secrets()
     for value in values:
         if value in text:
             text = text.replace(value, MARK)
     if "://" in text:
         text = _TOKEN.sub(_scrub_url_credentials, text)
-    for pattern, repl in _PATTERNS:
-        text = pattern.sub(repl, text)
+    for needle, pattern, repl in _PATTERN_GUARDS:
+        if needle is None or needle in text:
+            text = pattern.sub(repl, text)
     return text
 
 

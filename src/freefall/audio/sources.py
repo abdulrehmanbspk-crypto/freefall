@@ -58,22 +58,30 @@ def resample(pcm: bytes, src: int, dst: int) -> bytes:
         # Every output lands on an input sample. Keep the same floor length.
         step = src // dst
         return s[: n * step : step].tobytes()
-    out = array.array("h", [0]) * n
     if 2 * src == 3 * dst:
         # 24 kHz to 16 kHz: each triple yields its first sample and the midpoint
         # of the other two. A trailing pair contributes only its first sample.
-        out[::2] = s[:-1:3]
-        for i, a, b in zip(range(1, n, 2), s[1::3], s[2::3]):
-            out[i] = int((a + b) / 2)  # truncate toward zero, including negative halves
-        return out.tobytes()
-    for i in range(n):
+        sl = s.tolist()
+        out_list = [0] * n
+        out_list[::2] = sl[:-1:3]
+        out_list[1::2] = [int((a + b) / 2) for a, b in zip(sl[1::3], sl[2::3])]
+        return array.array("h", out_list).tobytes()
+    sl = s.tolist()
+    slen = len(sl)
+    out_list = [0] * n
+    safe_n = min(n, int((slen - 1) * dst / src)) if slen > 1 else 0
+    for i in range(safe_n):
         pos = i * src / dst
         j = int(pos)
-        frac = pos - j
-        a = s[j] if j < len(s) else 0
-        b = s[j + 1] if j + 1 < len(s) else a
-        out[i] = int(a + (b - a) * frac)
-    return out.tobytes()
+        a = sl[j]
+        out_list[i] = int(a + (sl[j + 1] - a) * (pos - j))
+    for i in range(safe_n, n):
+        pos = i * src / dst
+        j = int(pos)
+        a = sl[j] if j < slen else 0
+        b = sl[j + 1] if j + 1 < slen else a
+        out_list[i] = int(a + (b - a) * (pos - j))
+    return array.array("h", out_list).tobytes()
 
 
 async def wav_chunks(

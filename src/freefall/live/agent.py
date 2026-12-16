@@ -132,14 +132,15 @@ class LiveMetrics:
 
 def voiced(pcm: bytes, threshold: float = 0.01) -> bool:
     """Cheap energy check on PCM16LE (RMS over full scale)."""
-    import array
     import math
 
-    a = array.array("h")
-    a.frombytes(pcm[: len(pcm) // 2 * 2][:4800])  # first 100 ms is plenty
-    if not a:
+    n_bytes = min(len(pcm) & ~1, 4800)  # first 100 ms is plenty
+    if not n_bytes:
         return False
-    return math.sqrt(sum(x * x for x in a[::4]) / len(a[::4])) / 32768 > threshold
+    mv = memoryview(pcm)[:n_bytes].cast("h")[::4]
+    sumprod = getattr(math, "sumprod", None)
+    acc = sumprod(mv, mv) if sumprod is not None else sum(x * x for x in mv)
+    return math.sqrt(acc / len(mv)) / 32768 > threshold
 
 
 def diff_box(

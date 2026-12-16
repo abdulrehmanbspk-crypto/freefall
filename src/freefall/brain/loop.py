@@ -669,17 +669,27 @@ class Brain:
         if line not in self.feedback:
             self.feedback.append(line)
 
-    def _hit(self, x: int, y: int) -> dict | None:
-        """The smallest element of this turn's table under a point, or None."""
+    def _hit_element(self, x: int, y: int) -> tuple[int, dict] | None:
+        """The smallest element (id, dict) of this turn's table under a point, or None."""
         table = self.table
         if table is None:
             return None
-        hits = [
-            (el["w"] * el["h"], n, el)
-            for n, el in table.elements.items()
-            if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
-        ]
-        return min(hits, key=lambda h: (h[0], h[1]))[2] if hits else None
+        best_key: tuple[int, int] | None = None
+        best_el: dict | None = None
+        for n, el in table.elements.items():
+            ex, ey = el["x"], el["y"]
+            ew, eh = el["w"], el["h"]
+            if ex <= x < ex + ew and ey <= y < ey + eh:
+                key = (ew * eh, n)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_el = el
+        return (best_key[1], best_el) if best_key is not None and best_el is not None else None
+
+    def _hit(self, x: int, y: int) -> dict | None:
+        """The smallest element of this turn's table under a point, or None."""
+        found = self._hit_element(x, y)
+        return found[1] if found is not None else None
 
     def _under(self, cmd: Command) -> str:
         """For a pixel click, the smallest element of this turn's table under
@@ -867,15 +877,10 @@ class Brain:
         table = self.table
         if table is None or cmd.verb != "point_at":
             return cmd
-        x, y = cmd.args["x"], cmd.args["y"]
-        hits = [
-            (el["w"] * el["h"], n, el)
-            for n, el in table.elements.items()
-            if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
-        ]
-        if not hits:
+        found = self._hit_element(cmd.args["x"], cmd.args["y"])
+        if found is None:
             return cmd
-        _, n, el = min(hits, key=lambda h: (h[0], h[1]))
+        n, el = found
         label = cmd.args.get("label") or element_name(el)[:MAX_LABEL_CHARS]
         line = f"point #{n}" + (f" {quote(cmd.args['label'])}" if cmd.args.get("label") else "")
         return Command(
@@ -1536,9 +1541,14 @@ class Brain:
         )
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
-        logged = build_context(
-            **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
-        )
+        if self.telemetry is None:
+            logged = ""
+        elif not self.private_hints and parts["app_notes"] is None:
+            logged = context
+        else:
+            logged = build_context(
+                **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
+            )
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []

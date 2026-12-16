@@ -13,7 +13,7 @@ from __future__ import annotations
 import time
 from io import BytesIO
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageDraw
 
 LIT = 24  # gray level above which a pixel counts as content
 MAX_LIT_OUTSIDE = 0.02
@@ -26,11 +26,10 @@ def lit_outside(jpeg: bytes, box: tuple[int, int, int, int]) -> float:
     x0, y0, x1, y1 = box
     mask = Image.new("L", g.size, 255)
     ImageDraw.Draw(mask).rectangle((x0, y0, x1, y1), fill=0)
-    lit = g.point(lambda v: 255 if v > LIT else 0)
-    hist = ImageChops.multiply(lit, mask).histogram()
+    lit_out = sum(g.histogram(mask=mask)[LIT + 1 :])
     # The mask rectangle is inclusive (x0..x1, y0..y1), clipped to the image.
     inside = max(0, min(x1, g.width - 1) - max(x0, 0) + 1) * max(0, min(y1, g.height - 1) - max(y0, 0) + 1)
-    return hist[255] / max(1, g.width * g.height - inside)
+    return lit_out / max(1, g.width * g.height - inside)
 
 
 def box_around(
@@ -52,14 +51,20 @@ def lit_outside_rects(jpeg: bytes, rects: list[list[int]], pad: int = 6) -> floa
         return _lit_outside_rects(im.convert("L"), rects, pad)
 
 
-def _lit_outside_rects(g: Image.Image, rects: list[list[int]], pad: int = 6) -> float:
-    keep = Image.new("L", g.size, 255)
+def _build_mask(size: tuple[int, int], rects: list[list[int]], pad: int) -> tuple[Image.Image, int]:
+    keep = Image.new("L", size, 255)
     draw = ImageDraw.Draw(keep)
     for x, y, w, h in rects:
         draw.rectangle((x - pad, y - pad, x + w + pad, y + h + pad), fill=0)
     outside = keep.histogram()[255]
-    lit = g.point(lambda v: 255 if v > LIT else 0)
-    return ImageChops.multiply(lit, keep).histogram()[255] / max(1, outside)
+    return keep, outside
+
+
+def _lit_outside_rects(
+    g: Image.Image, rects: list[list[int]], pad: int = 6, mask: tuple[Image.Image, int] | None = None
+) -> float:
+    keep, outside = mask if mask is not None else _build_mask(g.size, rects, pad)
+    return sum(g.histogram(mask=keep)[LIT + 1 :]) / max(1, outside)
 
 
 def _rects(rects) -> list[list[int]]:
@@ -94,6 +99,7 @@ class FrameGuard:
         self.tripped: str | None = None
         self.worst = 0.0
         self.log: list[tuple[int, int, float, bool]] = []  # (w, h, lit outside, passed), first 64 frames
+        self._mask_cache: dict[tuple[tuple[int, int], tuple[tuple[int, ...], ...]], tuple[Image.Image, int]] = {}
 
     def held_too_long(self) -> bool:
         """Trip if the current run of held frames is older than the limit,
@@ -109,14 +115,23 @@ class FrameGuard:
             if self.unknown == tuple(size):
                 self.unknown = None
 
-    def __call__(self, jpeg: bytes) -> bool:
+    def check_image(self, im: Image.Image) -> bool:
         if self.tripped:
             self.blocked += 1
             return False
-        with Image.open(BytesIO(jpeg)) as im:
-            size = im.size
-            rects = self.by_size.get(size) or self.any_size
-            frac = _lit_outside_rects(im.convert("L"), rects) if rects else 1.0
+        size = im.size
+        rects = self.by_size.get(size) or self.any_size
+        if rects:
+            cache_key = (size, tuple(tuple(r) for r in rects))
+            mask = self._mask_cache.get(cache_key)
+            if mask is None:
+                if len(self._mask_cache) >= 8:
+                    self._mask_cache.clear()
+                mask = _build_mask(size, rects, 6)
+                self._mask_cache[cache_key] = mask
+            frac = _lit_outside_rects(im.convert("L"), rects, mask=mask)
+        else:
+            frac = 1.0
         ok = bool(rects) and frac <= self.limit
         if len(self.log) < 64:
             self.log.append((size[0], size[1], round(frac, 4), ok))
@@ -137,6 +152,13 @@ class FrameGuard:
             self.blocked += 1
             self.tripped = f"{size[0]}x{size[1]} frame {frac:.2%} lit outside the target's windows"
         return ok
+
+    def __call__(self, jpeg: bytes) -> bool:
+        if self.tripped:
+            self.blocked += 1
+            return False
+        with Image.open(BytesIO(jpeg)) as im:
+            return self.check_image(im)
 
 
 def check(jpeg: bytes, box: tuple[int, int, int, int], limit: float = MAX_LIT_OUTSIDE) -> None:

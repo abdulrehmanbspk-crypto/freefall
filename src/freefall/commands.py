@@ -221,6 +221,15 @@ Parsed = Union[Command, Rejected]
 
 _PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
 _NUM = r"-?\d+(?:\.\d+)?"
+_NUM_RE = re.compile(_NUM)
+_PAREN_CALL_RE = re.compile(r"^([A-Za-z_]+)\((.*)\)\s*;?$")
+_VERB_RE = re.compile(r"([A-Za-z_]+)\b(.*)$")
+_POINT_XY_RE = re.compile(rf"({_NUM})[\s,]+({_NUM})(.*)$", re.S)
+_SPLIT_RE = re.compile(r"[\s,]+")
+_CLICK_COUNT_RE = re.compile(r"x[1-3]")
+_TASK_ID_RE = re.compile(r"[0-9]{1,18}")
+_FENCE_LANG_RE = re.compile(r"[A-Za-z0-9_-]+")
+_QWEN3_VL_RE = re.compile(r"qwen3-vl(?:$|[:-])")
 _SMART = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})
 
 
@@ -263,7 +272,8 @@ def _clean(line: str) -> str:
     s = _PREFIX.sub("", s, count=1)
     s = s.rstrip("`").strip()
     # click(10, 20) / click 10,20 -> click 10 20
-    s = re.sub(r"^([A-Za-z_]+)\((.*)\)\s*;?$", r"\1 \2", s)
+    if "(" in s:
+        s = _PAREN_CALL_RE.sub(r"\1 \2", s)
     return s
 
 
@@ -272,7 +282,7 @@ def _nums(tokens: list[str], n: int) -> list[int] | None:
         return None
     out = []
     for t in tokens[:n]:
-        if not re.fullmatch(_NUM, t):
+        if not _NUM_RE.fullmatch(t):
             return None
         value = float(t)
         if not -(2**31) <= value <= 2**31 - 1:
@@ -366,7 +376,7 @@ def parse_line(
     s = _clean(line)
     if not s or s.startswith("#") or s.startswith("//"):
         return None
-    m = re.match(r"([A-Za-z_]+)\b(.*)$", s)
+    m = _VERB_RE.match(s)
     if not m:
         return None
     verb = m.group(1).lower()
@@ -389,7 +399,7 @@ def parse_line(
 
     verb_word = m.group(1)
     if verb == "ink":
-        sub = re.match(r"([A-Za-z_]+)\b(.*)$", rest)
+        sub = _VERB_RE.match(rest)
         sub_verb = draw.DRAW_ALIASES.get(sub.group(1).lower(), sub.group(1).lower()) if sub else ""
         if sub_verb not in INK_VERBS:
             return None if verb_word[0].isupper() else bad("ink needs a shape: box, circle, arrow, line, pen, clear...")
@@ -398,9 +408,9 @@ def parse_line(
     if verb == "focus" or (verb in {"press", "click", "type", "point"} and rest.startswith("#")):
         return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements)
 
-    if verb == "point" and re.match(_NUM, rest):
+    if verb == "point" and _NUM_RE.match(rest):
         # Guide mode: show a place (the pointer overlay flies there with a label).
-        pm = re.match(rf"({_NUM})[\s,]+({_NUM})(.*)$", rest, re.S)
+        pm = _POINT_XY_RE.match(rest)
         xy = _nums([pm.group(1), pm.group(2)], 2) if pm else None
         if xy is None:
             return bad('point needs X Y: point X Y "label"')
@@ -436,12 +446,12 @@ def parse_line(
                 return bad(error)
         return Command(verb, {"text": text}, raw, index)
 
-    tokens = [t for t in re.split(r"[\s,]+", rest) if t]
+    tokens = [t for t in _SPLIT_RE.split(rest) if t] if "," in rest else rest.split()
 
     if verb in {"move", "double"}:
         xy = _nums(tokens, 2)
         if xy is None:
-            return bad(f"{verb} needs X Y") if tokens and re.match(_NUM, tokens[0]) else None
+            return bad(f"{verb} needs X Y") if tokens and _NUM_RE.match(tokens[0]) else None
         if not in_bounds(*xy):
             return bad(f"point {xy[0]},{xy[1]} outside screenshot")
         return Command(verb, {"x": xy[0], "y": xy[1]}, raw, index)
@@ -449,7 +459,7 @@ def parse_line(
     if verb == "click":
         xy = _nums(tokens, 2)
         if xy is None:
-            return bad("click needs X Y") if tokens and re.match(_NUM, tokens[0]) else None
+            return bad("click needs X Y") if tokens and _NUM_RE.match(tokens[0]) else None
         if not in_bounds(*xy):
             return bad(f"point {xy[0]},{xy[1]} outside screenshot")
         button = "right" if verb_raw in {"rightclick", "right_click"} else "left"
@@ -458,7 +468,7 @@ def parse_line(
             tl = t.lower()
             if tl in {"left", "right", "middle"}:
                 button = tl
-            elif re.fullmatch(r"x[1-3]", tl):
+            elif _CLICK_COUNT_RE.fullmatch(tl):
                 count = int(tl[1:])
             else:
                 return bad(f"unknown click option {t!r}")
@@ -545,7 +555,7 @@ def parse_line(
             return Command("task", {"op": "add", "text": text}, raw, index)
         if sub in {"activate", "done"}:
             tid = tail.strip().strip('"')
-            if not re.fullmatch(r"[0-9]{1,18}", tid):
+            if not _TASK_ID_RE.fullmatch(tid):
                 return bad(f"task {sub} needs a numeric ID")
             return Command("task", {"op": sub, "id": int(tid)}, raw, index)
         return bad("task needs add|activate|done")
@@ -669,7 +679,7 @@ class LineParser:
             self.in_fence = not self.in_fence
             rest = stripped.lstrip("`").strip()
             # ```text  -> language tag, ignore; ```click 1 2``` -> command
-            if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
+            if not rest or _FENCE_LANG_RE.fullmatch(rest) and rest.lower() not in VERBS:
                 return []
             line = rest
         if self.space == NORM1000:
@@ -710,6 +720,6 @@ def model_space(model: str) -> str:
     model = model.lower()
     # Qwen3-VL uses relative coordinates. Qwen2.5-VL uses pixels.
     name = model.rsplit("/", 1)[-1]
-    if re.match(r"qwen3-vl(?:$|[:-])", name):
+    if _QWEN3_VL_RE.match(name):
         return NORM1000
     return NORM1000 if "gemini" in model else PIXELS

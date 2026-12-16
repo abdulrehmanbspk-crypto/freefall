@@ -127,6 +127,8 @@ class WireGate(SafetyGate):
         (rightctrl is control). A report the gate cannot read counts as every
         modifier held."""
         names = self.s.state.get("held") or []
+        if not names:
+            return set()
         if not isinstance(names, list) or not all(isinstance(k, str) for k in names):
             return set(MODIFIER_KEYS)
         return {_reported_name(k) for k in names}

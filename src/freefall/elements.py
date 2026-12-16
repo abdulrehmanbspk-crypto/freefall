@@ -20,6 +20,7 @@ import time
 import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any
 
 from .commands import element_name, element_role, quote
@@ -110,7 +111,7 @@ class ElementTable:
         writes (pixels or the 0-1000 grid), so it can match ids to the image.
         """
         out = []
-        for n, el in list(self.elements.items())[:limit]:
+        for n, el in islice(self.elements.items(), limit):
             cx, cy = el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
             if space == "norm1000":
                 cx, cy = round(cx * 1000 / max(1, self.width)), round(cy * 1000 / max(1, self.height))
@@ -131,7 +132,7 @@ class ElementTable:
     def state_text(self, limit: int = 40) -> str:
         """Names and values for a decision question ("App state ...")."""
         parts = []
-        for el in list(self.elements.values())[:limit]:
+        for el in islice(self.elements.values(), limit):
             name, value = element_name(el), el.get("value")
             if not (name or value):
                 continue
@@ -163,10 +164,9 @@ def parse_table(data: dict) -> ElementTable:
         if not isinstance(e, dict):
             raise ValueError("invalid element")
         n, role = _int(e.get("n")), _clean_text(e.get("role"))
-        box = [_int(e.get(k)) for k in ("x", "y", "w", "h")]
-        if n is None or n < 1 or role is None or None in box or n in out:
+        x, y, ew, eh = _int(e.get("x")), _int(e.get("y")), _int(e.get("w")), _int(e.get("h"))
+        if n is None or n < 1 or role is None or x is None or y is None or ew is None or eh is None or n in out:
             raise ValueError("invalid element")
-        x, y, ew, eh = box
         if ew <= 0 or eh <= 0 or not (0 <= x + ew // 2 < w and 0 <= y + eh // 2 < h):
             continue  # not on the frame: the model cannot see it, so it does not get it
         el: dict[str, Any] = {"role": role[:64], "x": x, "y": y, "w": ew, "h": eh}

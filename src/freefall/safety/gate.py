@@ -54,11 +54,12 @@ terminal and a missing answer counts as "no".
 from __future__ import annotations
 
 import asyncio
+import functools
 import math
 import re
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Iterable, Sequence
 
 from ..commands import (
@@ -73,7 +74,7 @@ from ..commands import (
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
+from ..decide.local import BACKS_OUT, LocalDecider, _LOOKALIKES, normalize, risky, strip_marks
 from ..platforms import resolve_platform
 from ..types import Frame
 from .terminal import ask_line
@@ -132,6 +133,13 @@ _REMOTE_SCRIPT = (
 DENY_TEXT = re.compile(
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
     rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
+    re.I | re.M,
+)
+# Equivalent to DENY_TEXT when neither "curl" nor "wget" appears in the text:
+# skips _REMOTE_SCRIPT's backtracking without changing DENY_TEXT.pattern.
+_DENY_TEXT_NO_REMOTE = re.compile(
+    r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
+    r"\bdiskutil\s+erase|csrutil\s+disable)",
     re.I | re.M,
 )
 # Match command positions (including shell wrappers and pipelines) instead
@@ -219,13 +227,19 @@ def at_command_position(text: str, start: int) -> bool:
 _CONTINUATION = re.compile(rf"\\[{_BREAKS}]")
 
 
-def starts_freefall_agent(text: str) -> str | None:
+_QUOTE_MASK = re.compile(r"[;&|`)]")
+
+
+def starts_freefall_agent(text: str, *, _normalized: str | None = None) -> str | None:
     """'deny' when the text runs a Freefall agent with its checks off,
     'confirm' when it runs one at all, else None."""
+    norm = _normalized if _normalized is not None else normalize_for_deny(text)
     found = None
-    for t in dict.fromkeys(_CONTINUATION.sub("", v) for v in (text, normalize_for_deny(text))):
-        masked = _QUOTED.sub(lambda q: re.sub(r"[;&|`)]", " ", q.group()), t)
+    for t in dict.fromkeys(_CONTINUATION.sub("", v) for v in (text, norm)):
+        masked: str | None = None
         for m in _FREEFALL_AGENT.finditer(t):
+            if masked is None:
+                masked = _QUOTE_MASK.sub(" ", t) if ("'" in t or '"' in t) else t
             end = _COMMAND_END.search(masked, m.end())
             args = t[m.end() : end.start() if end else len(t)]
             if at_command_position(t, m.start()) and _CHECKS_OFF.search(args):
@@ -254,28 +268,44 @@ WINDOWS_CLOSE_COMBOS = [{"option", "f4"}, {"control", "f4"}, {"control", "w"}, {
 CLOSE_REASON = "quits or closes"
 
 
+_CRLF_CONT = re.compile(r"\\\r\n")
+_IFS_RE = re.compile(r"\$\{IFS\}|\$IFS")
+_CONT_NL_RE = re.compile(r"\\\r?\n")
+_ANSI_C_RE = re.compile(r"\$'([\w./-]*)'")
+_QUOTED_WORD_RE = re.compile(r"""(['"])([\w./-]*)\1""")
+_ESC_ALNUM_RE = re.compile(r"\\(?=[A-Za-z0-9])")
+
+
 def join_continuations(text: str) -> str:
     """The text as the shell reads it after a backslash before a line break:
     both gone, the lines joined with nothing between them (`su\\` Return `do`
     is `sudo`). Any character that types as Return counts, and so does CR LF."""
-    return _CONTINUATION.sub("", re.sub(r"\\\r\n", "", text))
+    if "\\" not in text:
+        return text
+    return _CONTINUATION.sub("", _CRLF_CONT.sub("", text))
 
 
 def normalize_for_deny(text: str) -> str:
     """Undo shell obfuscation for the deny check only; the typed text is unchanged."""
-    out = re.sub(r"\$\{IFS\}|\$IFS", " ", text)
+    out = _IFS_RE.sub(" ", text) if "$IFS" in text or "${IFS}" in text else text
     # A backslash before a line break continues the command on the next line.
     # The shell joins the two with nothing between them; this keeps a space,
     # and text_rules also checks the text joined the shell's way
     # (join_continuations), so "su\" Return "do ls" reads as "sudo ls" while
     # "sudo \" Return "ls" still reads as sudo.
-    out = re.sub(r"\\\r?\n", " ", out)
+    has_bs = "\\" in out
+    if has_bs:
+        out = _CONT_NL_RE.sub(" ", out)
     # Quotes inside or around a bare word vanish in the shell: ba''sh,
     # b"a"sh, 'sh' and $'curl' run bash, sh and curl.
-    out = re.sub(r"\$'([\w./-]*)'", r"\1", out)
-    out = re.sub(r"""(['"])([\w./-]*)\1""", r"\2", out)
+    if "$'" in out:
+        out = _ANSI_C_RE.sub(r"\1", out)
+    if "'" in out or '"' in out:
+        out = _QUOTED_WORD_RE.sub(r"\2", out)
     # The shell drops a backslash before a letter or digit: s\udo runs sudo.
-    return re.sub(r"\\(?=[A-Za-z0-9])", "", out)
+    if has_bs:
+        out = _ESC_ALNUM_RE.sub("", out)
+    return out
 
 
 # Move to Trash, Empty Trash, delete immediately: deleting files.
@@ -498,19 +528,25 @@ _SENSITIVE_OTHER = (
     "카드|코드|비밀번호|암호|사용자|아이디|계좌|이메일|메일|전화|휴대|주소|번호|인증|확인|보안|유효|만료|"
     "소유자|명의|복구|시드|문구|비밀"
 )
+_SENSITIVE_ASCII = re.compile(rf"{_SENSITIVE_LATIN}|\b(pin|key|keys|id|ids|dob|otp)\b")
 SENSITIVE_FIELD = re.compile(rf"{_SENSITIVE_LATIN}|{_SENSITIVE_OTHER}|\b(pin|key|keys|id|ids|dob|otp)\b")
 # Scripts of the languages the word lists cover. A name in any other script
 # (Greek, Thai, Hebrew ...) is not understood, so it takes the normal path.
 _KNOWN_SCRIPTS = ("LATIN", "CYRILLIC", "ARABIC", "DEVANAGARI", "CJK", "HIRAGANA", "KATAKANA", "HANGUL")
 
 
-def fast_name_ok(text: str) -> bool:
-    """True only for a field name the fast path understands and that names
-    nothing sensitive. Fails closed: digits (OTP boxes such as "Digit 1"),
-    fewer than two letters, letters from a script the lists do not cover,
-    Latin mixed with Cyrillic or Greek (Сard with a Cyrillic С), a risk word
-    or a sensitive stem in any reading."""
+def _fast_name_ok_uncached(text: str) -> bool:
     n = normalize(text)
+    if n.isascii():
+        letter_count = 0
+        for ch in n:
+            if ch.isalpha():
+                letter_count += 1
+            elif "0" <= ch <= "9":
+                return False
+        if letter_count < 2 or risky(text):
+            return False
+        return not _SENSITIVE_ASCII.search(n)
     letters = [ch for ch in n if ch.isalpha()]
     if len(letters) < 2 or any(unicodedata.category(ch) == "Nd" for ch in n):
         return False
@@ -525,7 +561,24 @@ def fast_name_ok(text: str) -> bool:
         return False
     if risky(text):
         return False
-    return not any(SENSITIVE_FIELD.search(r) for r in readings(text))
+    s = strip_marks(n)
+    return not any(SENSITIVE_FIELD.search(r) for r in (n, s, n.translate(_LOOKALIKES), s.translate(_LOOKALIKES)))
+
+
+@functools.lru_cache(maxsize=1024)
+def _fast_name_ok_cached(text: str) -> bool:
+    return _fast_name_ok_uncached(text)
+
+
+def fast_name_ok(text: str) -> bool:
+    """True only for a field name the fast path understands and that names
+    nothing sensitive. Fails closed: digits (OTP boxes such as "Digit 1"),
+    fewer than two letters, letters from a script the lists do not cover,
+    Latin mixed with Cyrillic or Greek (Сard with a Cyrillic С), a risk word
+    or a sensitive stem in any reading."""
+    if len(text) <= 256:
+        return _fast_name_ok_cached(text)
+    return _fast_name_ok_uncached(text)
 
 
 def plain_line(text: str) -> bool:
@@ -542,6 +595,7 @@ class Verdict:
     decision_ms: float | None = None
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
+    _text_checked: bool = field(default=False, init=False, repr=False, compare=False)
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -682,49 +736,54 @@ class SafetyGate:
             return Verdict("confirm", f"{SYSTEM_REASON}: {combo}")
         return None
 
+    @staticmethod
+    def _deny_text_match(text: str) -> bool:
+        lower = text.lower()
+        rx = DENY_TEXT if ("curl" in lower or "wget" in lower) else _DENY_TEXT_NO_REMOTE
+        return bool(rx.search(text))
+
     def text_rules(self, text: str) -> Verdict | None:
         """The deny and agent rules for typed text, on one `type` line or on
         the whole line typed before a Return (`typed_line`)."""
         # The Windows check reads the raw text: normalize_for_deny drops
         # backslashes, which are path separators on Windows.
+        norm = normalize_for_deny(text)
         joined = join_continuations(text)
         if (
-            DENY_TEXT.search(normalize_for_deny(text))
-            or (joined != text and DENY_TEXT.search(normalize_for_deny(joined)))
+            self._deny_text_match(norm)
+            or (joined != text and self._deny_text_match(normalize_for_deny(joined)))
             or (self.platform == "windows" and WINDOWS_DENY_TEXT.search(text))
         ):
             return Verdict("deny", "dangerous shell text")
-        agent = starts_freefall_agent(text)
+        agent = starts_freefall_agent(text, _normalized=norm)
         if agent == "deny":
             return Verdict("deny", "starts another Freefall agent with its checks off")
         if agent == "confirm":
             return Verdict("confirm", "starts another Freefall agent")
         return None
 
-    def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
+    def _chord_rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
-            v = self.text_rules(text)
-            if v is not None:
-                return v
             if has_line_break(text):
-                # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")
-            mods = self.held_keys(held) & CHORD_MODIFIERS
-            if mods:
-                # Under a held Cmd, Control or Option each typed character is
-                # a chord: `hold cmd`, `hold shift`, `type "d"` is Cmd+Shift+D.
+            held_now = self.held_keys(held)
+            if held_now & CHORD_MODIFIERS:
                 for ch in text:
-                    v = self._combo(self.held_keys(held) | {typed_key(ch)})
+                    v = self._combo(held_now | {typed_key(ch)})
                     if v is not None:
                         return v
         keys = self.keys_down(cmd, held)
         if keys and (cmd.verb == "press" or not cmd.args.get("modifier") or keys - MODIFIER_KEYS):
-            # A combo fires once a non-modifier key is down with it: holding
-            # cmd alone does nothing yet, but cmd joining a held delete
-            # repeats as Cmd+Delete.
             return self._combo(keys)
         return None
+
+    def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
+        if cmd.verb in TEXT_VERBS:
+            v = self.text_rules(cmd.args["text"])
+            if v is not None:
+                return v
+        return self._chord_rule_check(cmd, held)
 
     def needs_risk_check(self, cmd: Command, held: Iterable[str] = ()) -> bool:
         if self.mode != "off" and cmd.verb in ("hold", "release") and cmd.args.get("key") == "mouse":
@@ -898,7 +957,9 @@ class SafetyGate:
         if v is None and self.needs_risk_check(cmd, held):
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
-                return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
+                v = Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
+                v._text_checked = True
+                return v
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
@@ -922,7 +983,9 @@ class SafetyGate:
                 v = Verdict("confirm", floor, score, ms, backend)
             else:
                 v = Verdict("allow", "", score, ms, backend)
-        return v or Verdict("allow")
+        out = v or Verdict("allow")
+        out._text_checked = True
+        return out
 
     async def check(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
         return await self.finalize(cmd, await self.assess(cmd, frame, context))
@@ -935,7 +998,7 @@ class SafetyGate:
         # Holding a key does not ask by itself. With confirmations off,
         # nothing asks; deny rules still hold.
         if v.action == "allow":
-            again = self.rule_check(cmd)
+            again = self._chord_rule_check(cmd) if v._text_checked else self.rule_check(cmd)
             if again is not None and again.action != "allow":
                 v = Verdict(again.action, again.reason, v.risk, v.decision_ms, v.backend)
         line = self.line_check(cmd)

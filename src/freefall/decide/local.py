@@ -6,6 +6,7 @@ gate when a remote decider times out.
 
 from __future__ import annotations
 
+import functools
 import re
 import unicodedata
 import time
@@ -165,12 +166,16 @@ def normalize(text: str) -> str:
     Ｓｅｎｄ, math 𝐒𝐞𝐧𝐝 and ligatures become Send; decomposed accents are
     composed), case folded (Paßwort becomes passwort) and invisible
     characters dropped."""
+    if text.isascii():
+        return text.lower()
     return _INVISIBLE.sub("", unicodedata.normalize("NFKC", text)).casefold()
 
 
 def strip_marks(text: str) -> str:
     """The text without combining marks: "submi̇t" (casefolded Turkish İ,
     i plus a combining dot) reads as submit."""
+    if text.isascii():
+        return text
     decomposed = unicodedata.normalize("NFD", text)
     return unicodedata.normalize("NFC", "".join(c for c in decomposed if unicodedata.category(c) != "Mn"))
 
@@ -185,12 +190,27 @@ def readings(text: str) -> list[str]:
     """`text` the four ways `risky` reads it: normalized, without combining
     marks, and both with Cyrillic and Greek lookalike letters taken as Latin."""
     n = normalize(text)
+    if n.isascii():
+        return [n, n, n, n]
     s = strip_marks(n)
     return [n, s, n.translate(_LOOKALIKES), s.translate(_LOOKALIKES)]
 
 
 def _match(text: str) -> bool:
-    return bool(RISKY.search(text) or RISKY_I18N.search(text) or RISKY_I18N_PLAIN.search(text))
+    if RISKY.search(text) or RISKY_I18N.search(text):
+        return True
+    return not text.isascii() and bool(RISKY_I18N_PLAIN.search(text))
+
+
+@functools.lru_cache(maxsize=1024)
+def _risky_cached(text: str) -> bool:
+    n = normalize(text).replace("_", " ")
+    if n.isascii():
+        return _match(n)
+    for t in (n, strip_marks(_MARKED_SAFE.sub(" ", n))):
+        if _match(t) or _match(t.translate(_LOOKALIKES)):
+            return True
+    return False
 
 
 def risky(text: str) -> bool:
@@ -203,7 +223,11 @@ def risky(text: str) -> bool:
     An underscore is read as a space: it is a word character, so the word
     boundary never found the word in an accessibility id such as
     `send_button`, the only name an unlabelled icon button has."""
+    if len(text) <= 256:
+        return _risky_cached(text)
     n = normalize(text).replace("_", " ")
+    if n.isascii():
+        return _match(n)
     for t in (n, strip_marks(_MARKED_SAFE.sub(" ", n))):
         if _match(t) or _match(t.translate(_LOOKALIKES)):
             return True
@@ -211,7 +235,9 @@ def risky(text: str) -> bool:
 
 
 def imperative(text: str) -> bool:
-    return bool(IMPERATIVE.search(text) or IMPERATIVE_I18N.search(text) or IMPERATIVE_I18N_PLAIN.search(text))
+    if IMPERATIVE.search(text) or IMPERATIVE_I18N.search(text):
+        return True
+    return not text.isascii() and bool(IMPERATIVE_I18N_PLAIN.search(text))
 
 
 def risk_level(text: str, levels: int = 5) -> float:

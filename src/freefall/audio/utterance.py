@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
-from .vad import rms_dbfs
+from .vad import _rms_dbfs_samples
 
 # Quieter than this in every 30 ms window: digital or near silence. Far below
 # speech from any microphone (about -40 to -15 dBFS), so a quiet speaker
@@ -27,8 +27,12 @@ _WINDOW_S = 0.03
 
 
 def heard_speech(pcm: bytes, rate: int) -> bool:
-    step = max(2, int(rate * _WINDOW_S) * 2)
-    return any(rms_dbfs(pcm[i : i + step]) > SILENCE_DBFS for i in range(0, len(pcm), step))
+    n_bytes = len(pcm) & ~1
+    if not n_bytes:
+        return False
+    step_samples = max(1, int(rate * _WINDOW_S))
+    mv = memoryview(pcm)[:n_bytes].cast("h")
+    return any(_rms_dbfs_samples(mv[i : i + step_samples]) > SILENCE_DBFS for i in range(0, len(mv), step_samples))
 
 
 # [BLANK_AUDIO], [ Silence ], (coughs), (music), *laughs*, ♪ ... ♪
